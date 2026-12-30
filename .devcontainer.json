@@ -1,12 +1,13 @@
 {
-    "name": "ludeeus/integration_blueprint",
-    "image": "mcr.microsoft.com/devcontainers/base:debian",
+    "image": "mcr.microsoft.com/devcontainers/python:3.14",
+    "initializeCommand": "mkdir -p \"$HOME/.cache/devcontainer\" && (umask 077; printf 'GH_TOKEN=%s\\n' \"$(PATH=/opt/homebrew/bin:/usr/local/bin:$PATH gh auth token 2>/dev/null)\" > \"$HOME/.cache/devcontainer/gh.env\")",
+    "runArgs": [
+        "--env-file",
+        "${localEnv:HOME}/.cache/devcontainer/gh.env"
+    ],
     "postCreateCommand": "scripts/setup",
     "forwardPorts": [
         8123
-    ],
-    "runArgs": [
-        "--network=host"
     ],
     "portsAttributes": {
         "8123": {
@@ -21,7 +22,8 @@
                 "github.vscode-pull-request-github",
                 "ms-python.python",
                 "ms-python.vscode-pylance",
-                "ryanluker.vscode-coverage-gutters"
+                "ryanluker.vscode-coverage-gutters",
+                "anthropic.claude-code"
             ],
             "settings": {
                 "files.eol": "\n",
@@ -32,19 +34,30 @@
                 "files.trimTrailingWhitespace": true,
                 "python.analysis.typeCheckingMode": "basic",
                 "python.analysis.autoImportCompletions": true,
+                "python.defaultInterpreterPath": "/usr/local/bin/python",
                 "[python]": {
                     "editor.defaultFormatter": "charliermarsh.ruff"
-                }
+                },
+                "dev.containers.copyGitConfig": true,
+                "claudeCode.allowDangerouslySkipPermissions": true
             }
         }
     },
     "remoteUser": "vscode",
     "features": {
-        "ghcr.io/devcontainers/features/python:1": {
-            "version": "3.14"
-        },
         "ghcr.io/devcontainers-extra/features/apt-packages:1": {
             "packages": "ffmpeg,libturbojpeg0,libpcap-dev"
-        }
+        },
+        "ghcr.io/devcontainers/features/node:2": {
+            "version": "lts"
+        },
+        "ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {},
+        "ghcr.io/devcontainers/features/github-cli:1": {}
+    },
+    "mounts": [
+        "source=${localEnv:HOME}/.claude,target=/home/vscode/.claude,type=bind"
+    ],
+    "containerEnv": {
+        "CLAUDE_CONFIG_DIR": "/home/vscode/.claude"
     }
 }
