@@ -1,7 +1,6 @@
 """The REST API client."""
 
 from collections.abc import AsyncIterator
-from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import ClientResponseError
@@ -11,7 +10,13 @@ from custom_components.airbolt.airbolt_api.client import (
     AirboltClientError,
 )
 
-from .conftest import DEVICE_ID, DEVICE_UUID, FakeAirbolt, FakeResponse
+from .conftest import (
+    DEVICE_ID,
+    DEVICE_UUID,
+    FakeAirbolt,
+    FakeResponse,
+    login_payload,
+)
 
 
 @pytest.fixture
@@ -131,11 +136,37 @@ async def test_command_rejection_raises(
 
 
 async def test_get_logs_in_again_on_401(
-    client: AirboltClient, airbolt: FakeAirbolt, monkeypatch: pytest.MonkeyPatch
+    client: AirboltClient, airbolt: FakeAirbolt
 ) -> None:
-    """A read with an expired token recovers (after a long wait, skipped here)."""
-    sleep = AsyncMock()
-    monkeypatch.setattr("asyncio.sleep", sleep)
+    """A read with an expired token logs in and repeats."""
     airbolt.queued = [FakeResponse(401, {})]
     assert (await client.get_user_info()).username == "tester"
-    sleep.assert_awaited_once_with(500)
+    assert [path for _, path, _ in airbolt.requests] == [
+        "/api/users/me",
+        "/api/login",
+        "/api/users/me",
+    ]
+
+
+async def test_get_retries_only_once(
+    client: AirboltClient, airbolt: FakeAirbolt
+) -> None:
+    """A read that is still refused after logging in raises."""
+    airbolt.queued = [
+        FakeResponse(401, {}),
+        FakeResponse(200, login_payload()),
+        FakeResponse(401, {}),
+    ]
+    with pytest.raises(ClientResponseError):
+        await client.get_user_info()
+    assert len(airbolt.requests) == 3  # noqa: PLR2004
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_failed_login_is_not_retried(airbolt: FakeAirbolt, status: int) -> None:
+    """A failed login raises after one request."""
+    airbolt.queued = [FakeResponse(status, {})]
+    async with AirboltClient() as api:
+        with pytest.raises(ClientResponseError):
+            await api.login("tester", "wrong")
+    assert len(airbolt.requests) == 1

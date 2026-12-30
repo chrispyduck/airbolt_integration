@@ -1,6 +1,5 @@
 """The Airbolt API client class."""
 
-import asyncio
 import json
 import logging
 from typing import Self
@@ -75,22 +74,20 @@ class AirboltClient:
         await self._session.close()
 
     async def _get(self, path: str) -> str:
-        """Execute a HTTP GET request for the given path relative to the API root."""
-        retry = True
-        while retry:
-            response = await self._session.get(urljoin(AirboltClient.BASE_URL, path))
+        """
+        Execute a HTTP GET request for the given path relative to the API root.
 
-            if response.status == HTTP_OK:
-                return await response.text()
+        On 401 the client logs in again once and retries.
+        """
+        url = urljoin(AirboltClient.BASE_URL, path)
+        response = await self._session.get(url)
+        if response.status == HTTP_UNAUTHORIZED:
+            logger.warning("GET %s returned 401; logging in again", path)
+            await self._reauthenticate()
+            response = await self._session.get(url)
 
-            if response.status == HTTP_UNAUTHORIZED:
-                logger.warning(
-                    "Failed to GET %s: %i: %s", path, response.status, response.reason
-                )
-                await asyncio.sleep(500)
-                await self._reauthenticate()
-            else:
-                retry = False
+        if response.status == HTTP_OK:
+            return await response.text()
 
         response.raise_for_status()
         return ""  # should never happen since raise_for_status raises an exception
@@ -153,21 +150,17 @@ class AirboltClient:
         return await self._put(f"devices/{device_id}", {"_id": device_id, **fields})
 
     async def _post(self, path: str, body: dict) -> str:
-        """Execute a HTTP POST request for the given path relative to the API root."""
-        retry = True
-        while retry:
-            response = await self._session.post(
-                urljoin(AirboltClient.BASE_URL, path), json=body
-            )
+        """
+        Execute a HTTP POST request for the given path relative to the API root.
 
-            if response.status == HTTP_OK:
-                return await response.text()
+        Only used to log in, so a refusal is raised rather than retried.
+        """
+        response = await self._session.post(
+            urljoin(AirboltClient.BASE_URL, path), json=body
+        )
 
-            if response.status == HTTP_UNAUTHORIZED:
-                await asyncio.sleep(500)
-                await self._reauthenticate()
-            else:
-                retry = False
+        if response.status == HTTP_OK:
+            return await response.text()
 
         response.raise_for_status()
         return ""  # should never happen since raise_for_status raises an exception

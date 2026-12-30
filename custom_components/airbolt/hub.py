@@ -12,7 +12,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from aiohttp.web import HTTPClientError
+from aiohttp import ClientResponseError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from pydantic import TypeAdapter, ValidationError
@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 _DATETIME_ADAPTER = TypeAdapter(datetime)
+# Statuses from the login endpoint that mean the credentials were refused.
+_REFUSED_LOGIN_STATUSES = (400, 401, 403)
 
 
 _LOGGER = logging.getLogger(f"{DOMAIN}.hub")
@@ -680,14 +682,11 @@ class Hub:
         try:
             user = await self._client.login(username, password)
             self._user = user
-        except HTTPClientError as client_error:
-            _LOGGER.warning(
-                "Login failed for %s: %s",
-                username,
-                client_error.reason,
-                exc_info=client_error,
-            )
-            raise InvalidCredentialsError from client_error
+        except ClientResponseError as error:
+            if error.status not in _REFUSED_LOGIN_STATUSES:
+                raise
+            _LOGGER.warning("Login refused for %s: %s", username, error.status)
+            raise InvalidCredentialsError from error
 
     async def verify_credentials(self, username: str, password: str) -> None:
         """Verify that the user's credentials are valid."""

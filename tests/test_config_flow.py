@@ -1,5 +1,6 @@
 """The configuration flow."""
 
+import pytest
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -43,6 +44,18 @@ async def test_login_error(hass: HomeAssistant, airbolt: FakeAirbolt) -> None:
     result = await start_flow(hass, USER_INPUT)
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "unknown"}
+    assert airbolt.closed
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+async def test_refused_credentials(
+    hass: HomeAssistant, airbolt: FakeAirbolt, status: int
+) -> None:
+    """Refused credentials are reported as such."""
+    airbolt.queued = [FakeResponse(status, {})]
+    result = await start_flow(hass, USER_INPUT)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_auth"}
     assert airbolt.closed
 
 
