@@ -16,7 +16,7 @@ from .const import (  # pylint:disable=unused-import
     CONFIG_USERNAME,
     DOMAIN,
 )
-from .hub import Hub
+from .hub import Hub, InvalidCredentialsError
 
 _LOGGER = logging.getLogger(f"{DOMAIN}.config_flow")
 
@@ -82,6 +82,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 info = await validate_input(self.hass, user_input)
                 return self.async_create_entry(title=info["title"], data=user_input)
+            except InvalidCredentialsError:
+                errors["base"] = "invalid_auth"
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"

@@ -22,3 +22,15 @@ keep-runtime-typing = true
 
 [lint.mccabe]
 max-complexity = 25
+
+[lint.per-file-ignores]
+"tests/**" = [
+    "S101",  # pytest uses assert
+    "S105",  # test credentials
+    "S106",
+    "ARG001",  # fixtures requested for their side effects
+    "PLR0913",  # parametrized tests and fixtures take many arguments
+    "PLR0917",
+    "TC002",  # imports used only in annotations
+    "TC003",
+]

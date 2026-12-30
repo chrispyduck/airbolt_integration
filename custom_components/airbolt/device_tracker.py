@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from homeassistant.components.device_tracker.config_entry import TrackerEntity
+from homeassistant.components.device_tracker import TrackerEntity
 from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -117,11 +117,6 @@ class LocationTracker(CoordinatorEntity, TrackerEntity):
     def location_accuracy(self) -> int:
         """Return the accuracy of the last reported coordinates."""
         return self._tracker.accuracy
-
-    @property
-    def location_name(self) -> str | None:
-        """Return nothing so HASS will use the coordinates."""
-        return None
 
     @property
     def device_type(self) -> str:
