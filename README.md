@@ -64,9 +64,6 @@ If you want to contribute to this please read the [Contribution guidelines](CONT
 
 [commits-shield]: https://img.shields.io/github/commit-activity/y/chrispyduck/airbolt_integration.svg?style=for-the-badge
 [commits]: https://github.com/chrispyduck/airbolt_integration/commits/main
-[discord]: https://discord.gg/Qa5fW2R
-[discord-shield]: https://img.shields.io/discord/330944238910963714.svg?style=for-the-badge
-[exampleimg]: example.png
 [license-shield]: https://img.shields.io/github/license/chrispyduck/airbolt_integration.svg?style=for-the-badge
 [maintenance-shield]: https://img.shields.io/badge/maintainer-chrispyduck-blue.svg?style=for-the-badge
 [releases-shield]: https://img.shields.io/github/release/chrispyduck/airbolt_integration.svg?style=for-the-badge
