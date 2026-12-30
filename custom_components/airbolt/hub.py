@@ -9,18 +9,32 @@ from __future__ import annotations
 # This dummy hub always returns 3 rollers.
 import collections
 import logging
-from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from aiohttp.web import HTTPClientError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from pydantic import TypeAdapter, ValidationError
 
 from . import airbolt_api as api
-from .const import DOMAIN
+from .const import (
+    BACKUP_REFRESH_INTERVAL,
+    DOMAIN,
+    FALLBACK_POLL_INTERVAL,
+    LOCATION_SOURCE_CELL,
+    LOCATION_SOURCE_GPS,
+    TRACKING_MODE_AUTO,
+    TRACKING_MODE_CUSTOM,
+)
 
 if TYPE_CHECKING:
+    import asyncio
+
+    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
+
+_DATETIME_ADAPTER = TypeAdapter(datetime)
 
 
 _LOGGER = logging.getLogger(f"{DOMAIN}.hub")
@@ -29,7 +43,7 @@ _LOGGER = logging.getLogger(f"{DOMAIN}.hub")
 class Tracker:
     """Maintains state for a GPS tracker."""
 
-    # pylint: disable=too-many-instance-attributes
+    # pylint: disable=too-many-instance-attributes,too-many-public-methods
 
     _id: str
     _name: str
@@ -56,6 +70,9 @@ class Tracker:
     _cell_requests_reset_on: datetime | None
     _cell_scan_limit: int
     _esim_updated_at: datetime
+    _device_id: str
+    _tracking_mode: str
+    _schedule_report: list[str]
 
     def __init__(self, discovered_info: api.FoundDevice) -> None:
         """
@@ -76,6 +93,9 @@ class Tracker:
         self._cell_requests_reset_on = discovered_info.cell_requests_reset_on
         self._cell_scan_limit = discovered_info.cell_scan_limit
         self._esim_updated_at = discovered_info.esim.updated_at
+        self._device_id = discovered_info.id
+        self._tracking_mode = discovered_info.tracking_mode or TRACKING_MODE_CUSTOM
+        self._schedule_report = list(discovered_info.schedule_report)
         self.update_device(discovered_info)
 
     def update_device(self, discovered_info: api.FoundDevice) -> bool:
@@ -103,6 +123,9 @@ class Tracker:
             and self._cell_requests_reset_on == discovered_info.cell_requests_reset_on
             and self._cell_scan_limit == discovered_info.cell_scan_limit
             and self._esim_updated_at == discovered_info.esim.updated_at
+            and self._tracking_mode
+            == (discovered_info.tracking_mode or TRACKING_MODE_CUSTOM)
+            and self._schedule_report == list(discovered_info.schedule_report)
         ):
             return False
 
@@ -127,6 +150,9 @@ class Tracker:
         self._cell_requests_reset_on = discovered_info.cell_requests_reset_on
         self._cell_scan_limit = discovered_info.cell_scan_limit
         self._esim_updated_at = discovered_info.esim.updated_at
+        self._device_id = discovered_info.id
+        self._tracking_mode = discovered_info.tracking_mode or TRACKING_MODE_CUSTOM
+        self._schedule_report = list(discovered_info.schedule_report)
         return True
 
     def update_location(self, history_entry: api.HistoryEntry) -> bool:
@@ -156,10 +182,77 @@ class Tracker:
             self._modem_temperature = history_entry.modem_temperature
         return True
 
+    def apply_info_update(self, data: dict[str, Any]) -> bool:
+        """
+        Apply a pushed ``device-info-update`` payload (or a settings response).
+
+        Modem reports carry only modem fields; when a setting is changed anywhere
+        (dashboard, app or Home Assistant) the server pushes the whole device
+        document, so settings are applied too. Returns whether anything changed.
+        """
+        changed = False
+
+        def _set(attr: str, value: object) -> None:
+            nonlocal changed
+            if value is not None and getattr(self, attr, None) != value:
+                setattr(self, attr, value)
+                changed = True
+
+        if data.get("lastSeenTime"):
+            try:
+                last_seen = _DATETIME_ADAPTER.validate_python(data["lastSeenTime"])
+                _set("_last_seen", last_seen)
+            except ValidationError:
+                _LOGGER.debug("Ignoring bad lastSeenTime %r", data["lastSeenTime"])
+        _set("_modem_state", data.get("modem_state"))
+        _set("_modem_temperature", data.get("modem_temperature_f"))
+        _set("_modem_voltage", data.get("modem_voltage"))
+        _set("_operating_mode", data.get("operatingMode"))
+        _set("_reporting_interval", data.get("scheduleReportInterval"))
+        _set("_tracking_mode", data.get("tracking_mode"))
+        if isinstance(data.get("scheduleReport"), list):
+            _set("_schedule_report", list(data["scheduleReport"]))
+        if isinstance(data.get("name"), str) and data["name"]:
+            _set("_name", data["name"])
+        if isinstance(data.get("accelerometer"), dict):
+            try:
+                accel = api.AccelerometerConfiguration.model_validate(
+                    data["accelerometer"]
+                )
+                _set("_accelerometer", accel)
+            except ValidationError:
+                _LOGGER.debug("Ignoring bad accelerometer %r", data["accelerometer"])
+        return changed
+
     @property
     def id(self) -> str:
         """Unique identifier of this tracker."""
         return self._id
+
+    @property
+    def device_id(self) -> str:
+        """Server-side document id (``_id``), used by most settings endpoints."""
+        return self._device_id
+
+    @property
+    def tracking_mode(self) -> str:
+        """``auto`` (Airbolt manages tracking) or ``custom``."""
+        return self._tracking_mode
+
+    @property
+    def auto_mode(self) -> bool:
+        """Whether Auto Mode is on (manual tracking settings are then locked)."""
+        return self._tracking_mode == TRACKING_MODE_AUTO
+
+    @property
+    def schedule_report(self) -> list[str]:
+        """Location sources used for scheduled reports: gps, wifi, cell."""
+        return list(self._schedule_report)
+
+    @property
+    def imei(self) -> str:
+        """IMEI of the tracker; used to address its live update room."""
+        return self._imei
 
     @property
     def name(self) -> str:
@@ -330,8 +423,9 @@ class AirboltCoordinator(DataUpdateCoordinator):
             _LOGGER,
             # Name of the data. For logging purposes.
             name=self.__class__.__name__,
-            # Polling interval. Will only be polled if there are subscribers.
-            update_interval=timedelta(minutes=5),
+            # Poll at the original rate until the push connection is up; then
+            # Hub switches to the slow backup refresh (see _handle_realtime_connect).
+            update_interval=FALLBACK_POLL_INTERVAL,
         )
         self._hub = hub
 
@@ -370,13 +464,16 @@ class AirboltCoordinator(DataUpdateCoordinator):
                     )
                     self._hub.devices[tracker_id] = Tracker(discovered_device)
 
+            # make sure live updates are subscribed for every known device
+            await self._hub.sync_realtime_rooms()
+
             # update trackers that are listening for updates
             for tracker_id in listening_tracker_ids:
                 tracker = self._hub.devices[tracker_id]
                 page = await self._hub.client.get_device_history_page(
                     tracker.id, page=1, page_size=1
                 )
-                if page.success:
+                if page.success and page.data:
                     coordinator_data[tracker_id]["location"] = tracker.update_location(
                         page.data[0]
                     )
@@ -391,6 +488,8 @@ class AirboltCoordinator(DataUpdateCoordinator):
 class Hub:
     """Dummy hub for Hello World example."""
 
+    # pylint: disable=too-many-instance-attributes
+
     manufacturer = "Airbolt"
 
     _coordinator: AirboltCoordinator
@@ -398,6 +497,8 @@ class Hub:
     _client: api.AirboltClient
     _user: api.UserInfo
     _devices: dict[str, Tracker]
+    _realtime: api.AirboltRealtime | None
+    _realtime_task: asyncio.Task | None
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Init dummy hub."""
@@ -405,10 +506,175 @@ class Hub:
         self._client = api.AirboltClient()
         self._coordinator = AirboltCoordinator(hass, self)
         self._devices = {}
+        self._realtime = None
+        self._realtime_task = None
+        self._realtime_connected_before = False
 
     async def close(self) -> None:
         """Clean up this hub instance."""
+        if self._realtime is not None:
+            await self._realtime.stop()
+        if self._realtime_task is not None and not self._realtime_task.done():
+            self._realtime_task.cancel()
+        self._realtime = None
+        self._realtime_task = None
         await self._client.close()
+
+    def start_realtime(self, entry: ConfigEntry) -> None:
+        """Open the push connection used by the Airbolt dashboard for live updates."""
+        self._realtime = api.AirboltRealtime(
+            self._client.session,
+            token_provider=lambda: self._client.auth_header,
+            token_refresher=self._client.reauthenticate,
+            device_rooms=lambda: [t.imei for t in self._devices.values() if t.imei],
+            on_event=self._handle_realtime_event,
+            on_connect=self._handle_realtime_connect,
+            on_disconnect=self._handle_realtime_disconnect,
+        )
+        self._realtime_task = entry.async_create_background_task(
+            self._hass, self._realtime.run(), name=f"{DOMAIN} live updates"
+        )
+
+    async def sync_realtime_rooms(self) -> None:
+        """Subscribe to live updates for any newly discovered devices."""
+        if self._realtime is not None:
+            await self._realtime.sync_rooms()
+
+    async def _handle_realtime_connect(self) -> None:
+        """Switch to the slow backup refresh and catch up on anything missed."""
+        self._coordinator.update_interval = BACKUP_REFRESH_INTERVAL
+        if self._realtime_connected_before:
+            await self._coordinator.async_request_refresh()
+        self._realtime_connected_before = True
+
+    def _handle_realtime_disconnect(self) -> None:
+        """Go back to regular polling until the push connection returns."""
+        self._coordinator.update_interval = FALLBACK_POLL_INTERVAL
+
+    def _tracker_by_imei(self, imei: object) -> Tracker | None:
+        if not imei:
+            return None
+        for tracker in self._devices.values():
+            if tracker.imei == imei:
+                return tracker
+        return None
+
+    async def _handle_realtime_event(self, name: str, payload: dict[str, Any]) -> None:
+        """Apply a pushed event to the matching tracker and notify entities."""
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return
+        tracker = self._tracker_by_imei(data.get("imei")) or self._devices.get(
+            str(data.get("deviceUUID") or "")
+        )
+        if tracker is None:
+            _LOGGER.debug("Live update %s for unknown imei %s", name, data.get("imei"))
+            return
+
+        changes: dict[str, bool] = {}
+        if name == api.EVENT_DEVICE_INFO_UPDATE:
+            changes["device"] = tracker.apply_info_update(data)
+        elif name == api.EVENT_LOCATION_HISTORY_INSERT:
+            changes["location"] = await self._apply_location_event(tracker, data)
+        else:
+            return
+
+        if any(changes.values()):
+            self._coordinator.async_set_updated_data({tracker.id: changes})
+
+    # ---- settings -------------------------------------------------------------
+
+    def _notify_device_changed(self, tracker: Tracker) -> None:
+        self._coordinator.async_set_updated_data({tracker.id: {"device": True}})
+
+    def _require_custom_mode(self, tracker: Tracker) -> None:
+        if tracker.auto_mode:
+            msg = (
+                f"Auto Mode is on for {tracker.name}; set Tracking Mode to Custom "
+                "to change this setting"
+            )
+            raise SettingLockedError(msg)
+
+    async def request_location(self, tracker: Tracker) -> None:
+        """
+        Ask the tracker to report its location now.
+
+        The answer arrives through the live connection (``location-history-insert``)
+        and updates the tracker's position and sensors when it comes in.
+        """
+        await self._client.request_location(tracker.id)
+        _LOGGER.debug("Requested a location update from %s", tracker.name)
+
+    async def set_tracking_mode(self, tracker: Tracker, mode: str) -> None:
+        """Turn Auto Mode on (``auto``) or off (``custom``)."""
+        device = await self._client.update_tracking_mode(tracker.id, mode)
+        tracker.apply_info_update({"tracking_mode": mode, **device})
+        self._notify_device_changed(tracker)
+
+    async def set_operating_mode(self, tracker: Tracker, mode: str) -> None:
+        """Choose ``responsiveness`` or ``batteryLife``."""
+        await self._client.update_operating_mode(tracker.device_id, mode)
+        tracker.apply_info_update({"operatingMode": mode})
+        self._notify_device_changed(tracker)
+
+    async def set_reporting_interval(self, tracker: Tracker, seconds: int) -> None:
+        """Set how often the tracker sends a scheduled location update."""
+        self._require_custom_mode(tracker)
+        await self._client.update_device_settings(
+            tracker.device_id, scheduleReportInterval=seconds
+        )
+        tracker.apply_info_update({"scheduleReportInterval": seconds})
+        self._notify_device_changed(tracker)
+
+    async def set_location_source(
+        self, tracker: Tracker, source: str, *, enabled: bool
+    ) -> None:
+        """
+        Turn a location source (gps, wifi, cell) on or off.
+
+        Same rules as the dashboard: backup location (cell) needs GPS, so turning
+        cell on also turns GPS on, and turning GPS off also turns cell off.
+        """
+        self._require_custom_mode(tracker)
+        sources = tracker.schedule_report
+        if enabled:
+            if source == LOCATION_SOURCE_CELL and LOCATION_SOURCE_GPS not in sources:
+                sources.append(LOCATION_SOURCE_GPS)
+            if source not in sources:
+                sources.append(source)
+        else:
+            sources = [s for s in sources if s != source]
+            if source == LOCATION_SOURCE_GPS:
+                sources = [s for s in sources if s != LOCATION_SOURCE_CELL]
+        await self._client.update_device_settings(
+            tracker.device_id, scheduleReport=sources
+        )
+        tracker.apply_info_update({"scheduleReport": sources})
+        self._notify_device_changed(tracker)
+
+    async def _apply_location_event(
+        self, tracker: Tracker, data: dict[str, Any]
+    ) -> bool:
+        """
+        Update a tracker's location from a pushed history entry.
+
+        If the pushed entry lacks fields the integration needs (for example the
+        accuracy), the newest history entry is fetched once from the REST API.
+        """
+        try:
+            entry = api.HistoryEntry.model_validate({"deviceUUID": tracker.id, **data})
+        except ValidationError:
+            _LOGGER.debug(
+                "Pushed location for %s is incomplete; fetching latest entry",
+                tracker.id,
+            )
+            page = await self._client.get_device_history_page(
+                tracker.id, page=1, page_size=1
+            )
+            if not page.success or not page.data:
+                return False
+            entry = page.data[0]
+        return tracker.update_location(entry)
 
     async def _login(self, username: str, password: str) -> None:
         try:
@@ -440,7 +706,11 @@ class Hub:
             device_history = await self._client.get_device_history_page(
                 discovered_device.device_uuid, page=1, page_size=1
             )
-            last_position = device_history.data[0] if device_history.success else None
+            last_position = (
+                device_history.data[0]
+                if device_history.success and device_history.data
+                else None
+            )
             known_device = Tracker(discovered_device)
             if last_position:
                 known_device.update_location(last_position)
@@ -470,6 +740,10 @@ class Hub:
     def devices(self) -> dict[str, Tracker]:
         """Returns a list of known devices."""
         return self._devices
+
+
+class SettingLockedError(Exception):
+    """A setting can't be changed while Auto Mode manages it."""
 
 
 class InvalidCredentialsError(Exception):

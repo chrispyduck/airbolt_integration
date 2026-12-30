@@ -1,6 +1,7 @@
 """The Airbolt API client class."""
 
 import asyncio
+import json
 import logging
 from typing import Self
 from urllib.parse import urljoin
@@ -94,6 +95,63 @@ class AirboltClient:
         response.raise_for_status()
         return ""  # should never happen since raise_for_status raises an exception
 
+    async def _put(self, path: str, body: dict) -> dict:
+        """Execute a HTTP PUT request and return the decoded JSON response."""
+        return await self._send_json("PUT", path, body)
+
+    async def _send_json(self, method: str, path: str, body: dict) -> dict:
+        """
+        Send a JSON request that changes something and return the JSON response.
+
+        ``path`` is relative to the API root; a leading slash makes it relative to
+        the host instead (the tracking-mode endpoint lives under ``/v3/api/``).
+        On 401 the client logs in again once and retries.
+        """
+        url = urljoin(AirboltClient.BASE_URL, path)
+        response = await self._session.request(method, url, json=body)
+        if response.status == HTTP_UNAUTHORIZED:
+            logger.warning("%s %s returned 401; logging in again", method, path)
+            await self._reauthenticate()
+            response = await self._session.request(method, url, json=body)
+        if response.status != HTTP_OK:
+            text = (await response.text())[:300]
+            msg = f"Airbolt rejected the change ({response.status}): {text}"
+            raise AirboltClientError(msg)
+        return json.loads(await response.text() or "{}")
+
+    async def request_location(self, device_uuid: str, mode: str = "once") -> None:
+        """
+        Ask a tracker to report its location now (the dashboard's Locate button).
+
+        The new location arrives later as a ``location-history-insert`` live update.
+        """
+        await self._send_json(
+            "POST", f"devices/locate/{device_uuid}", {"locationReportMode": mode}
+        )
+
+    async def update_tracking_mode(self, device_uuid: str, mode: str) -> dict:
+        """
+        Switch a tracker between ``auto`` and ``custom`` tracking mode.
+
+        Returns the updated device document (auto mode also changes the interval).
+        """
+        result = await self._put(
+            f"/v3/api/devices/tracking-mode/{device_uuid}", {"tracking_mode": mode}
+        )
+        return result.get("device") or {}
+
+    async def update_operating_mode(self, device_id: str, mode: str) -> None:
+        """Set ``responsiveness`` or ``batteryLife`` (``device_id`` is the _id)."""
+        await self._put(f"devices/operating-mode/{device_id}", {"operatingMode": mode})
+
+    async def update_device_settings(self, device_id: str, **fields: object) -> dict:
+        """
+        Update device fields such as scheduleReportInterval or scheduleReport.
+
+        ``device_id`` is the device's ``_id`` (not its UUID). Returns the device.
+        """
+        return await self._put(f"devices/{device_id}", {"_id": device_id, **fields})
+
     async def _post(self, path: str, body: dict) -> str:
         """Execute a HTTP POST request for the given path relative to the API root."""
         retry = True
@@ -119,6 +177,21 @@ class AirboltClient:
         self._username = username
         self._password = password
 
+        return await self._reauthenticate()
+
+    @property
+    def session(self) -> ClientSession:
+        """The aiohttp session used for API calls (shared with live updates)."""
+        return self._session
+
+    @property
+    def auth_header(self) -> str:
+        """The current authorization header, or an empty string before login."""
+        login_result = getattr(self, "_login_result", None)
+        return login_result.auth_header if login_result else ""
+
+    async def reauthenticate(self) -> LoginResult:
+        """Log in again with the stored credentials to obtain a fresh token."""
         return await self._reauthenticate()
 
     async def _reauthenticate(self) -> LoginResult:

@@ -13,10 +13,18 @@ from .classes import (
     WaterAlarmConfiguration,
 )
 from .client import AirboltClient
+from .realtime import (
+    EVENT_DEVICE_INFO_UPDATE,
+    EVENT_LOCATION_HISTORY_INSERT,
+    AirboltRealtime,
+)
 
 __all__ = [
+    "EVENT_DEVICE_INFO_UPDATE",
+    "EVENT_LOCATION_HISTORY_INSERT",
     "AccelerometerConfiguration",
     "AirboltClient",
+    "AirboltRealtime",
     "DeviceHistoryPage",
     "FoundDevice",
     "HistoryEntry",
