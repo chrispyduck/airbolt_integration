@@ -1,7 +1,7 @@
 """Datatypes used in Airbolt API responses."""
 
 from datetime import datetime  # noqa: TC003
-from typing import Literal
+from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, TypeAdapter
 
@@ -177,6 +177,8 @@ class FoundDevice(BaseModel):
     shared_user_count: int = Field(alias="sharedUserCount")
     subscription: DeviceSubscription
     cell_scan_limit: int = Field(alias="cellScanLimit")
+    tracking_mode: str | None = None
+    """``auto`` (Airbolt manages tracking settings) or ``custom``."""
 
 
 class PaginationInfo(BaseModel):
@@ -192,7 +194,10 @@ class PaginationInfo(BaseModel):
     current: int
 
 
-class PaginatedData[T](BaseModel):
+T = TypeVar("T")
+
+
+class PaginatedData(BaseModel, Generic[T]):  # noqa: UP046
     """A generic wrapper for paginated API responses."""
 
     data: list[T]

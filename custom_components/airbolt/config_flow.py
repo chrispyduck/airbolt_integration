@@ -49,9 +49,11 @@ async def validate_input(hass: HomeAssistant, data: dict) -> dict[str, Any]:
     password = data[CONFIG_PASSWORD]
 
     hub = Hub(hass)
-    await hub.verify_credentials(username, password)
-
-    return {"title": hub.name}
+    try:
+        await hub.verify_credentials(username, password)
+        return {"title": hub.name}
+    finally:
+        await hub.close()
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
